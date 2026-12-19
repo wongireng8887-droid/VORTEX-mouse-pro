@@ -9,9 +9,6 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.lang.reflect.Method
 
-// Dijalankan sebagai shell lewat app_process. Perintah dari stdin:
-//   D slot x y   (sentuh)    M slot x y   (geser)    U slot   (lepas)    R   (lepas semua)    Q   (keluar)
-//   T slot x y   (mulai ketuk berulang)    S slot   (hentikan ketuk berulang)
 object InjectMain {
     private var input: Any? = null
     private var inject: Method? = null
@@ -21,7 +18,7 @@ object InjectMain {
     private var devId = 0
     private var lastErr = ""
     private val lock = Any()
-    // ketuk berulang (mode Repeat) dijalankan di sini, bukan di thread utama aplikasi
+
     private val tapper = RepeatTapper(object : TapSink {
         override fun down(id: Int, x: Float, y: Float) { try { touch(0, id, x, y) } catch (e: Throwable) {} }
         override fun up(id: Int) { try { touch(2, id, 0f, 0f) } catch (e: Throwable) {} }
@@ -30,7 +27,6 @@ object InjectMain {
     @JvmStatic
     fun main(args: Array<String>) {
         var err = ""
-        // Beri aplikasi izin "akses penggunaan" lewat shell supaya logo V bisa muncul/hilang otomatis mengikuti game.
         if (args.isNotEmpty() && args[0].isNotEmpty()) {
             Thread {
                 try {
@@ -62,19 +58,24 @@ object InjectMain {
         System.out.flush()
         val r = BufferedReader(InputStreamReader(System.`in`))
         val pend = LinkedHashMap<Int, FloatArray>()
-        // gerakan yang menumpuk digabung: hanya posisi terbaru, dikirim sebagai SATU event MOVE
+
         fun flushMoves() {
             if (pend.isEmpty()) return
             synchronized(lock) {
                 var any = false
                 for ((id, p) in pend) {
                     val cur = pts[id] ?: continue
-                    cur[0] = p[0]; cur[1] = p[1]; any = true
+                    if (cur[0] != p[0] || cur[1] != p[1]) {
+                        cur[0] = p[0]
+                        cur[1] = p[1]
+                        any = true
+                    }
                 }
                 pend.clear()
                 if (any) send(MotionEvent.ACTION_MOVE)
             }
         }
+
         while (true) {
             val line = r.readLine() ?: break
             try {
@@ -110,6 +111,13 @@ object InjectMain {
     private fun touchLocked(action: Int, id: Int, x: Float, y: Float) {
         when (action) {
             0 -> {
+                if (pts.containsKey(id)) {
+                    // Jika id sudah ada, lepaskan dulu secara bersih sebelum menekan lagi
+                    val oldIdx = pts.keys.indexOf(id)
+                    send(if (pts.size == 1) MotionEvent.ACTION_UP
+                         else MotionEvent.ACTION_POINTER_UP or (oldIdx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT))
+                    pts.remove(id)
+                }
                 if (pts.isEmpty()) downTime = SystemClock.uptimeMillis()
                 pts[id] = floatArrayOf(x, y)
                 val idx = pts.keys.indexOf(id)
@@ -118,6 +126,7 @@ object InjectMain {
             }
             1 -> {
                 val p = pts[id] ?: return
+                if (p[0] == x && p[1] == y) return
                 p[0] = x; p[1] = y
                 send(MotionEvent.ACTION_MOVE)
             }
@@ -137,7 +146,7 @@ object InjectMain {
 
     private fun releaseAllLocked() {
         try {
-            for (id in pts.keys.toList()) touch(2, id, 0f, 0f)
+            for (id in pts.keys.toList()) touchLocked(2, id, 0f, 0f)
             pts.clear()
         } catch (e: Throwable) {}
     }
@@ -146,6 +155,7 @@ object InjectMain {
         val m = inject ?: return
         val target = input ?: return
         val n = pts.size
+        if (n == 0) return
         val props = Array(n) { MotionEvent.PointerProperties() }
         val coords = Array(n) { MotionEvent.PointerCoords() }
         var i = 0
@@ -167,3 +177,4 @@ object InjectMain {
         if (ok is Boolean && !ok) throw IllegalStateException("injectInputEvent false")
     }
 }
+

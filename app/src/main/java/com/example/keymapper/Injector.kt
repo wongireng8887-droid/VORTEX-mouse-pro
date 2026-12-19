@@ -9,7 +9,6 @@ import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-// Menjalankan InjectMain sebagai shell (lewat Shizuku ATAU debug nirkabel) dan mengirim sentuhan.
 object Injector {
     class Conn(val input: InputStream, val output: OutputStream, val err: InputStream?, val close: () -> Unit)
 
@@ -29,9 +28,6 @@ object Injector {
     private val workerLock = Any()
     private var worker: Thread? = null
 
-    // Satu thread pekerja yang TIDAK pernah keluar sendiri: saat antrean kosong ia menunggu di condition.
-    // (Versi sebelumnya keluar saat antrean kosong, dan ada celah waktu di mana perintah baru masuk tepat
-    // sebelum thread benar-benar mati sehingga antrean macet selamanya = sentuhan/klik berhenti total.)
     private fun ensureWorker() {
         synchronized(workerLock) {
             val existing = worker
@@ -49,15 +45,19 @@ object Injector {
     }
 
     private fun workerLoop() {
-        // Prioritas sedikit lebih tinggi supaya pengiriman gerakan kamera tidak ikut tertunda (jitter).
         try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) } catch (e: Throwable) {}
         while (true) {
-            // Ambil beberapa perintah sekaligus lalu tulis dengan SATU write+flush (lebih sedikit syscall saat ramai).
             val batch = ArrayList<TouchCommand>(16)
             qLock.lock()
             try {
                 while (touchQueue.isEmpty()) qCond.await()
-                while (touchQueue.isNotEmpty() && batch.size < 8) batch.add(touchQueue.removeFirst())
+                while (touchQueue.isNotEmpty() && batch.size < 8) {
+                    val next = touchQueue.peekFirst() ?: break
+                    // Pisahkan batch jika ketemu perintah DOWN (0) atau UP (2) setelah sudah ada item di batch,
+                    // agar UP dan DOWN tidak pernah tergabung dalam 1 frame/flush yang sama.
+                    if (batch.isNotEmpty() && (next.action == 0 || next.action == 2)) break
+                    batch.add(touchQueue.removeFirst())
+                }
             } catch (e: InterruptedException) {
                 return
             } finally {
@@ -103,7 +103,6 @@ object Injector {
 
     private fun changed() { onChange?.invoke() }
 
-    // backend: "Shizuku" atau "ADB". done(null) = sukses, selain itu pesan error (di thread latar).
     fun connect(ctx: Context, backend: String, done: ((String?) -> Unit)?) {
         if (connecting) { done?.invoke("Sedang menyambung..."); return }
         connecting = true
@@ -154,7 +153,6 @@ object Injector {
         }.start()
     }
 
-    // Sambung otomatis ke cara yang sedang aktif (Shizuku dulu, lalu debug nirkabel).
     fun autoStart(ctx: Context, done: ((String?) -> Unit)?) {
         if (ready) { done?.invoke(null); return }
         if (connecting) return
@@ -168,15 +166,11 @@ object Injector {
         }
     }
 
-    // Mouse-look can produce many MOVE events per frame. Never write/flush the
-    // Shizuku pipe on the UI thread: serialize injection on a worker and collapse
-    // consecutive MOVE updates for the same pointer when the worker falls behind.
     fun touch(action: Int, id: Int, x: Float, y: Float): Boolean {
         if (!ready || conn?.output == null) return false
         qLock.lock()
         try {
             if (action == 1) {
-                // Buang MOVE lama untuk jari yang sama setelah DOWN/UP terakhir; cukup posisi terbaru.
                 val iter = touchQueue.descendingIterator()
                 while (iter.hasNext()) {
                     val c = iter.next()
@@ -194,7 +188,6 @@ object Injector {
         return true
     }
 
-    // Ketuk berulang dijalankan oleh proses shell (tidak membebani thread utama).
     fun repeatStart(id: Int, x: Float, y: Float): Boolean = touch(4, id, x, y)
 
     fun repeatStop(id: Int) { touch(5, id, 0f, 0f) }
@@ -203,7 +196,6 @@ object Injector {
         if (!ready || conn?.output == null) return
         qLock.lock()
         try {
-            // Lepas-semua tidak boleh antre di belakang tumpukan gerakan lama.
             touchQueue.clear()
             touchQueue.addLast(TouchCommand(3, 0))
             qCond.signal()
@@ -218,7 +210,6 @@ object Injector {
         try { return touchQueue.size } finally { qLock.unlock() }
     }
 
-    // Antrean berisi tetapi tidak ada kemajuan >0,8 detik = penulisan ke shell macet.
     fun stuck(): Boolean =
         ready && queued() > 0 && android.os.SystemClock.uptimeMillis() - lastProgress > 800
 
@@ -234,7 +225,6 @@ object Injector {
         val c = conn
         conn = null
         if (c != null) {
-            // Perintah Q ditulis di thread terpisah: jika penulis lain sedang tersangkut, jangan ikut macet.
             val w = Thread {
                 try {
                     synchronized(lock) {
@@ -250,3 +240,4 @@ object Injector {
         }
     }
 }
+
